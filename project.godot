@@ -1,0 +1,10 @@
+config_version=5
+
+[application]
+
+config/name="Doodle Valley Server"
+run/main_scene="res://server.tscn"
+
+[autoload]
+
+Net="*res://net.gd"
