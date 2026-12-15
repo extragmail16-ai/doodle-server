@@ -1,0 +1,2 @@
+# One gift per line: PLAYERID item   or   PLAYERID money amount
+# Items: tiktok youtuber camera moderator owner
