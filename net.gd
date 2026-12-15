@@ -9,6 +9,7 @@ signal member_joined(id: int, info: Dictionary)
 signal member_left(id: int)
 signal member_info(id: int, info: Dictionary)
 signal member_pose(id: int, data: PackedByteArray)
+signal gift(what: String, amount: int, key: int)   ## from the server only
 
 ## Where the game finds the server. After you deploy it, change this to your
 ## address with wss:// in front, e.g. "wss://doodle-valley.onrender.com"
@@ -20,12 +21,17 @@ const RETRY_SECONDS := 5.0
 const WAKE_SECONDS := 75.0    ## a sleeping free server needs about a minute
 const PING_SECONDS := 5.0
 const SILENT_LIMIT_MS := 20000
+const MAX_GIFT := 1000000000000000  ## as good as no limit
 
 var online := false
 var room_label := "OFFLINE"   ## "PUBLIC 1", "CODE ABCD" or "OFFLINE"
 var notice := ""              ## short message such as "ROOM FULL"
 var members := {}             ## other players in your room: id -> info
 var profile := {"name": "DOODLE", "rgb": [9, 9, 9]}
+## Your permanent ID (see PlayerId). Only the server's log ever shows it: the
+## server keeps it to itself instead of passing it to the other players.
+var pid := ""
+var _keeps_ids := false       ## the server has said it will not pass it on
 
 var _wanted_code := ""        ## "" means a public lobby
 var _url := SERVER_URL
@@ -37,6 +43,7 @@ var _rooms := {}              ## key -> Array of ids
 var _room_of := {}            ## id -> key
 var _info_of := {}            ## id -> info
 var _seen := {}               ## id -> last time we heard from them
+var _logged := {}             ## id -> the ID line already written
 
 
 # ---------------------------------------------------------------- client side
@@ -69,6 +76,7 @@ func _on_connected() -> void:
 
 func _on_lost() -> void:
 	online = false
+	_keeps_ids = false
 	room_label = "OFFLINE"
 	for id: int in members.keys():
 		member_left.emit(id)
@@ -86,6 +94,7 @@ func _process(delta: float) -> void:
 			if _ping <= 0.0:
 				_ping = PING_SECONDS
 				_request_ping.rpc_id(1)
+				_send_id()
 		elif _retry > 0.0:
 			_retry -= delta
 			if _retry <= 0.0:
@@ -117,6 +126,28 @@ func set_profile(player_name: String, rgb: Array) -> void:
 		_request_info.rpc_id(1, profile)
 
 
+## Until the server has answered, only a blank one is sent, so an older server
+## can never hand your ID to other players.
+func _send_id() -> void:
+	if online and not pid.is_empty() and room_label != "OFFLINE":
+		_request_pose.rpc_id(1, pack_id(pid if _keeps_ids else ""))
+
+
+static func pack_id(code: String) -> PackedByteArray:
+	var data := PackedByteArray()
+	data.resize(POSE_BYTES)
+	data.encode_s16(0, -32768)  # no pose holds this
+	data.encode_u8(3, 254)      # no voice message holds this
+	var letters := code.to_ascii_buffer()
+	for i in mini(letters.size(), 8):
+		data[8 + i] = letters[i]
+	return data
+
+
+static func is_id(data: PackedByteArray) -> bool:
+	return data.size() == POSE_BYTES and data.decode_s16(0) == -32768 and data.decode_u8(3) == 254
+
+
 func send_pose(data: PackedByteArray) -> void:
 	if online and not members.is_empty():
 		_request_pose.rpc_id(1, data)
@@ -130,6 +161,7 @@ func _joined(label: String, others: Dictionary) -> void:
 	room_label = label
 	notice = ""
 	entered_room.emit()
+	_send_id()
 	for id: int in members:
 		member_joined.emit(id, members[id])
 	changed.emit()
@@ -167,6 +199,15 @@ func _peer_info(id: int, info: Dictionary) -> void:
 
 @rpc("authority", "call_remote", "unreliable_ordered", 1)
 func _peer_pose(id: int, data: PackedByteArray) -> void:
+	if id == 1 and is_id(data):
+		if not _keeps_ids:
+			_keeps_ids = true
+			_send_id()
+		return
+	if id == 1 and is_gift(data):
+		var what := data.slice(16, 32).get_string_from_ascii()
+		gift.emit(what, data.decode_s64(8), data.decode_u32(32))
+		return
 	if members.has(id):
 		member_pose.emit(id, data)
 
@@ -242,9 +283,77 @@ func _request_pose(data: PackedByteArray) -> void:
 	var id := multiplayer.get_remote_sender_id()
 	if not multiplayer.is_server() or data.size() != POSE_BYTES or not _room_of.has(id):
 		return
+	if is_id(data):
+		_log_id(id, data)
+		return
+	if is_gift(data):  # only the server makes these
+		return
 	for other: int in _rooms[_room_of[id]]:
 		if other != id:
 			_peer_pose.rpc_id(other, id, data)
+
+
+## Writes "name = ID" once for each name a player uses, then says it has it.
+func _log_id(id: int, data: PackedByteArray) -> void:
+	var code := ""
+	for i in 8:
+		var letter := char(data[8 + i])
+		if (letter >= "A" and letter <= "Z") or (letter >= "0" and letter <= "9"):
+			code += letter
+	if code.is_empty():
+		_peer_pose.rpc_id(id, 1, data)  # "you can send it, it stays here"
+		return
+	var line := "PLAYERID %s = %s" % [_info_of[id].name, code]
+	if _logged.get(id, "") != line:
+		_logged[id] = line
+		print(line)
+		# The list can live in gifts.txt beside the server, in GIFTS, or both.
+		_send_gifts(id, code, OS.get_environment("GIFTS") + "\n" + FileAccess.get_file_as_string("res://gifts.txt"))
+
+
+func _send_gifts(id: int, code: String, list: String) -> void:
+	for entry: Dictionary in gifts_for(code, list):
+		_peer_pose.rpc_id(id, 1, pack_gift(entry.what, entry.amount, entry.key))
+		print("GIFT %s %s %d" % [code, entry.what, entry.amount])
+
+
+## Reads the owner's list, such as "K7M2PQ9X money 500; K7M2PQ9X crown".
+## Each line is handed out once. Add #2, #3 to give the same thing again.
+static func gifts_for(code: String, list: String) -> Array:
+	var out := []
+	var seen := {}
+	for raw: String in list.replace(";", "\n").replace(",", "\n").split("\n", false):
+		var words := raw.strip_edges().to_lower().replace("\t", " ").split(" ", false)
+		if words.size() < 2 or words[0].to_upper() != code:
+			continue
+		var line := " ".join(words)
+		seen[line] = int(seen.get(line, 0)) + 1
+		var what := words[1]
+		var amount := 1
+		if what == "money" or what == "scribbles":
+			if words.size() < 3 or not words[2].is_valid_int():
+				continue
+			what = "money"
+			amount = clampi(words[2].to_int(), 0, MAX_GIFT)
+		out.append({"what": what, "amount": amount, "key": ("%s|%d" % [line, seen[line]]).hash()})
+	return out
+
+
+static func pack_gift(what: String, amount: int, key: int) -> PackedByteArray:
+	var data := PackedByteArray()
+	data.resize(POSE_BYTES)
+	data.encode_s16(0, -32768)
+	data.encode_u8(3, 253)
+	data.encode_s64(8, amount)
+	var letters := what.to_ascii_buffer()
+	for i in mini(letters.size(), 16):
+		data[16 + i] = letters[i]
+	data.encode_u32(32, key)
+	return data
+
+
+static func is_gift(data: PackedByteArray) -> bool:
+	return data.size() == POSE_BYTES and data.decode_s16(0) == -32768 and data.decode_u8(3) == 253
 
 
 func _leave(id: int, forget := true) -> void:
@@ -258,6 +367,7 @@ func _leave(id: int, forget := true) -> void:
 			_rooms.erase(key)
 	if forget:
 		_info_of.erase(id)
+		_logged.erase(id)
 		_seen.erase(id)
 
 
